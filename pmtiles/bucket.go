@@ -369,3 +369,23 @@ func OpenBucket(ctx context.Context, bucketURL string, bucketPrefix string) (Buc
 	wrappedBucket := BucketAdapter{bucket}
 	return wrappedBucket, err
 }
+
+// parseCloudURL parses URLs like s3://bucket/key?params into bucket URL and key
+func ParseCloudURL(cloudURL string) (string, string, error) {
+	u, err := url.Parse(cloudURL)
+	if err != nil {
+		return "", "", err
+	}
+
+	// Extract the bucket name and path
+	bucket := u.Host
+	path := strings.TrimPrefix(u.Path, "/")
+
+	// Reconstruct the bucket URL with query params (for endpoint, region, etc.)
+	bucketURL := u.Scheme + "://" + bucket
+	if u.RawQuery != "" {
+		bucketURL += "?" + u.RawQuery
+	}
+
+	return bucketURL, path, nil
+}

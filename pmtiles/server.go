@@ -6,14 +6,18 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"github.com/rs/cors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
+	"net/url"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/rs/cors"
 )
 
 type cacheKey struct {
@@ -507,6 +511,109 @@ func (lrw *loggingResponseWriter) WriteHeader(code int) {
 	lrw.ResponseWriter.WriteHeader(code)
 }
 
+type countingWriter struct {
+	io.Writer
+	bytesWritten int
+}
+
+func (cw *countingWriter) Write(p []byte) (n int, err error) {
+	n, err = cw.Writer.Write(p)
+	cw.bytesWritten += n
+	return
+}
+
+// handleExtract handles streaming extract requests from public URLs
+func (server *Server) handleExtract(ctx context.Context, w http.ResponseWriter, r *http.Request) (int, int) {
+	query := r.URL.Query()
+
+	// Parse url parameter (required) - the source PMTiles archive
+	sourceURL := query.Get("url")
+	if sourceURL == "" {
+		w.WriteHeader(400)
+		w.Write([]byte("url parameter is required (the source PMTiles archive URL)"))
+		return 400, 0
+	}
+
+	outputFilename := query.Get("output")
+
+	if outputFilename == "" {
+		parsed, err := url.Parse(sourceURL)
+		if err != nil {
+			outputFilename = "extract.pmtiles"
+		} else {
+			base := filepath.Base(parsed.Path)
+			ext := filepath.Ext(base)
+			// attempt to set filename to /<original_filename>_extract.pmtiles
+			outputFilename = fmt.Sprintf("%s_%s", strings.TrimRight(base, ext), "extract.pmtiles")
+		}
+
+	}
+
+	// Parse bbox parameter (required)
+	bbox := query.Get("bbox")
+	if bbox == "" {
+		w.WriteHeader(400)
+		w.Write([]byte("bbox parameter is required (format: min_lon,min_lat,max_lon,max_lat)"))
+		return 400, 0
+	}
+
+	// Parse optional minzoom and maxzoom
+	minzoom := int8(-1)
+	maxzoom := int8(-1)
+
+	if minzoomStr := query.Get("minzoom"); minzoomStr != "" {
+		val, err := strconv.ParseInt(minzoomStr, 10, 8)
+		if err != nil {
+			w.WriteHeader(400)
+			w.Write([]byte("Invalid minzoom parameter"))
+			return 400, 0
+		}
+		minzoom = int8(val)
+	}
+
+	if maxzoomStr := query.Get("maxzoom"); maxzoomStr != "" {
+		val, err := strconv.ParseInt(maxzoomStr, 10, 8)
+		if err != nil {
+			w.WriteHeader(400)
+			w.Write([]byte("Invalid maxzoom parameter"))
+			return 400, 0
+		}
+		maxzoom = int8(val)
+	}
+
+	// Parse optional overfetch parameter (default 0.05)
+	overfetch := float32(0.05)
+	if overfetchStr := query.Get("overfetch"); overfetchStr != "" {
+		val, err := strconv.ParseFloat(overfetchStr, 32)
+		if err != nil {
+			w.WriteHeader(400)
+			w.Write([]byte("Invalid overfetch parameter"))
+			return 400, 0
+		}
+		overfetch = float32(val)
+	}
+
+	// Set response headers
+	w.Header().Set("Content-Type", "application/vnd.pmtiles")
+	w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=\"%s\"", outputFilename))
+	w.WriteHeader(200)
+
+	// Create a counting writer to track bytes written
+	counter := &countingWriter{Writer: w}
+
+	// Use ExtractToWriter to stream the extract to the response
+	// sourceURL is the full URL, so we pass empty bucketURL and the full URL as key
+	// NormalizeBucketKey will parse it correctly
+	err := ExtractToWriter(ctx, server.logger, "", sourceURL, minzoom, maxzoom, "", bbox, counter, overfetch)
+	if err != nil {
+		server.logger.Printf("Extract failed for %s: %v", sourceURL, err)
+		// Can't change status code after WriteHeader, but log the error
+		return 500, counter.bytesWritten
+	}
+
+	return 200, counter.bytesWritten
+}
+
 // Serve an HTTP response from the archive
 func (server *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) int {
 	tracker := server.metrics.startRequest()
@@ -515,6 +622,20 @@ func (server *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) int {
 		w.WriteHeader(405)
 		tracker.finish(r.Context(), "", r.Method, 405, 0, false)
 		return 405
+	}
+
+	// Handle extract endpoint specially for streaming
+	if r.URL.Path == "/extract" {
+		// Don't allow HEAD requests for extract (streaming only)
+		if r.Method == http.MethodHead {
+			w.WriteHeader(405)
+			tracker.finish(r.Context(), "", "extract", 405, 0, false)
+			return 405
+		}
+
+		statusCode, bytesWritten := server.handleExtract(r.Context(), w, r)
+		tracker.finish(r.Context(), "", "extract", statusCode, bytesWritten, true)
+		return statusCode
 	}
 
 	archive, handler, statusCode, headers, body := server.get(r.Context(), r.URL.Path)

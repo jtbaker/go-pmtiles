@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/alecthomas/kong"
@@ -61,7 +62,7 @@ var cli struct {
 
 	Extract struct {
 		Input           string  `arg:"" help:"Input local or remote archive"`
-		Output          string  `arg:"" help:"Output archive" type:"path"`
+		Output          string  `arg:"" help:"Output archive (local path or remote URL like s3://bucket/key.pmtiles)"`
 		Bucket          string  `help:"Remote bucket of input archive"`
 		Region          string  `help:"local GeoJSON Polygon or MultiPolygon file for area of interest" type:"existingfile"`
 		Bbox            string  `help:"bbox area of interest: min_lon,min_lat,max_lon,max_lat" type:"string"`
@@ -133,6 +134,8 @@ func main() {
 		logger.SetOutput(io.Discard)
 	}
 
+
+
 	switch ctx.Command() {
 	case "show <path>":
 		err := pmtiles.Show(logger, os.Stdout, cli.Show.Bucket, cli.Show.Path, cli.Show.HeaderJson, cli.Show.Metadata, cli.Show.Tilejson, cli.Show.PublicURL, false, 0, 0, 0)
@@ -180,9 +183,29 @@ func main() {
 			logger.Fatal(startHTTPServer(cli.Serve.Interface+":"+strconv.Itoa(cli.Serve.Port), mux))
 		}
 	case "extract <input> <output>":
-		err := pmtiles.Extract(context.Background(), logger, cli.Extract.Bucket, cli.Extract.Input, cli.Extract.Minzoom, cli.Extract.Maxzoom, cli.Extract.Region, cli.Extract.Bbox, cli.Extract.Output, cli.Extract.DownloadThreads, cli.Extract.Overfetch, cli.Extract.DryRun)
-		if err != nil {
-			logger.Fatalf("Failed to extract, %v", err)
+		// Check if output is a remote URL by checking for cloud storage schemes
+		isRemoteOutput := strings.HasPrefix(cli.Extract.Output, "s3://") ||
+			strings.HasPrefix(cli.Extract.Output, "gs://") ||
+			strings.HasPrefix(cli.Extract.Output, "azblob://")
+
+		if isRemoteOutput {
+			// Parse the cloud URL to extract bucket and key
+			outputBucket, outputKey, err := pmtiles.ParseCloudURL(cli.Extract.Output)
+			if err != nil {
+				logger.Fatalf("Failed to parse output URL, %v", err)
+			}
+
+			// Extract directly to cloud storage
+			err = pmtiles.ExtractToBucket(context.Background(), logger, cli.Extract.Bucket, cli.Extract.Input, cli.Extract.Minzoom, cli.Extract.Maxzoom, cli.Extract.Region, cli.Extract.Bbox, outputBucket, outputKey, cli.Extract.DownloadThreads, cli.Extract.Overfetch, cli.Extract.DryRun)
+			if err != nil {
+				logger.Fatalf("Failed to extract to bucket, %v", err)
+			}
+		} else {
+			// Extract to local file
+			err := pmtiles.Extract(context.Background(), logger, cli.Extract.Bucket, cli.Extract.Input, cli.Extract.Minzoom, cli.Extract.Maxzoom, cli.Extract.Region, cli.Extract.Bbox, cli.Extract.Output, cli.Extract.DownloadThreads, cli.Extract.Overfetch, cli.Extract.DryRun)
+			if err != nil {
+				logger.Fatalf("Failed to extract, %v", err)
+			}
 		}
 	case "cluster <input>":
 		err := pmtiles.Cluster(logger, cli.Cluster.Input, !cli.Cluster.NoDeduplication)

@@ -8,6 +8,7 @@ import (
 	"github.com/RoaringBitmap/roaring/roaring64"
 	"github.com/dustin/go-humanize"
 	"github.com/paulmach/orb"
+	"gocloud.dev/blob"
 	"golang.org/x/sync/errgroup"
 	"io"
 	"io/ioutil"
@@ -572,6 +573,633 @@ func Extract(ctx context.Context, logger *log.Logger, bucketURL string, key stri
 		_, err = outfile.Write(headerBytes)
 		if err != nil {
 			return err
+		}
+	}
+
+	logger.Printf("Completed in %v with %v download threads (%v tiles/s).\n", time.Since(start), downloadThreads, float64(len(reencoded))/float64(time.Since(start).Seconds()))
+	totalRequests := 2                  // header + root
+	totalRequests += numOverfetchLeaves // leaves
+	totalRequests++                     // metadata
+	totalRequests += numOverfetchRanges
+	logger.Printf("Extract required %d total requests.\n", totalRequests)
+	logger.Printf("Extract transferred %s (overfetch %v) for an archive size of %s\n", humanize.Bytes(totalBytes), overfetch, humanize.Bytes(totalActualBytes))
+
+	return nil
+}
+
+// ExtractToWriter extracts a smaller archive and writes it to an io.Writer.
+// This is useful for streaming to HTTP responses or other non-seekable writers.
+// The extract is written sequentially: header, root directory, metadata, leaf directories, then tile data.
+// Note: Unlike ExtractToBucket which uses blob.Writer's internal buffering and concurrency,
+// this writes directly to the provided writer and downloads tiles sequentially.
+func ExtractToWriter(ctx context.Context, logger *log.Logger, bucketURL string, key string, minzoom int8, maxzoom int8, regionFile string, bbox string, writer io.Writer, overfetch float32) error {
+	// 1. fetch the header
+	start := time.Now()
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	bucketURL, key, err := NormalizeBucketKey(bucketURL, "", key)
+
+	if err != nil {
+		return err
+	}
+
+	bucket, err := OpenBucket(ctx, bucketURL, "")
+
+	if err != nil {
+		return fmt.Errorf("Failed to open bucket for %s, %w", bucketURL, err)
+	}
+	defer bucket.Close()
+
+	r, err := bucket.NewRangeReader(ctx, key, 0, HeaderV3LenBytes)
+
+	if err != nil {
+		return fmt.Errorf("Failed to create range reader for %s, %w", key, err)
+	}
+	b, err := io.ReadAll(r)
+	if err != nil {
+		return err
+	}
+	r.Close()
+
+	header, err := DeserializeHeader(b[0:HeaderV3LenBytes])
+
+	if !header.Clustered {
+		return fmt.Errorf("source archive must be clustered for extracts")
+	}
+
+	sourceMetadataOffset := header.MetadataOffset
+	sourceTileDataOffset := header.TileDataOffset
+
+	if minzoom == -1 || int8(header.MinZoom) > minzoom {
+		minzoom = int8(header.MinZoom)
+	}
+
+	if maxzoom == -1 || int8(header.MaxZoom) < maxzoom {
+		maxzoom = int8(header.MaxZoom)
+	}
+
+	if minzoom > maxzoom {
+		return fmt.Errorf("minzoom cannot be greater than maxzoom")
+	}
+
+	var relevantSet *roaring64.Bitmap
+	if regionFile != "" || bbox != "" {
+		if regionFile != "" && bbox != "" {
+			return fmt.Errorf("only one of region and bbox can be specified")
+		}
+
+		var multipolygon orb.MultiPolygon
+
+		if regionFile != "" {
+			dat, _ := ioutil.ReadFile(regionFile)
+			multipolygon, err = UnmarshalRegion(dat)
+
+			if err != nil {
+				return err
+			}
+		} else {
+			multipolygon, err = BboxRegion(bbox)
+			if err != nil {
+				return err
+			}
+		}
+
+		// 2. construct a relevance bitmap
+
+		bound := multipolygon.Bound()
+
+		boundarySet, interiorSet := bitmapMultiPolygon(uint8(maxzoom), multipolygon)
+		relevantSet = boundarySet
+		relevantSet.Or(interiorSet)
+		generalizeOr(relevantSet, uint8(minzoom))
+
+		header.MinLonE7 = int32(bound.Left() * 10000000)
+		header.MinLatE7 = int32(bound.Bottom() * 10000000)
+		header.MaxLonE7 = int32(bound.Right() * 10000000)
+		header.MaxLatE7 = int32(bound.Top() * 10000000)
+		header.CenterLonE7 = int32(bound.Center().X() * 10000000)
+		header.CenterLatE7 = int32(bound.Center().Y() * 10000000)
+	} else {
+		relevantSet = roaring64.New()
+		relevantSet.AddRange(ZxyToID(uint8(minzoom), 0, 0), ZxyToID(uint8(maxzoom)+1, 0, 0))
+	}
+
+	// 3. get relevant entries from root
+	dirOffset := header.RootOffset
+	dirLength := header.RootLength
+
+	rootReader, err := bucket.NewRangeReader(ctx, key, int64(dirOffset), int64(dirLength))
+	if err != nil {
+		return err
+	}
+	defer rootReader.Close()
+	rootBytes, err := io.ReadAll(rootReader)
+	if err != nil {
+		return err
+	}
+
+	rootDir := DeserializeEntries(bytes.NewBuffer(rootBytes), header.InternalCompression)
+
+	tileEntries, leaves := RelevantEntries(relevantSet, uint8(maxzoom), rootDir)
+
+	// 4. get all relevant leaf entries
+
+	leafRanges := make([]srcDstRange, 0)
+	for _, leaf := range leaves {
+		leafRanges = append(leafRanges, srcDstRange{header.LeafDirectoryOffset + leaf.Offset, 0, uint64(leaf.Length)})
+	}
+
+	overfetchLeaves, _ := mergeRanges(leafRanges, overfetch)
+	logger.Printf("fetching %d dirs, %d chunks, %d requests\n", len(leaves), len(leafRanges), overfetchLeaves.Len())
+
+	for {
+		if overfetchLeaves.Len() == 0 {
+			break
+		}
+		or := overfetchLeaves.Remove(overfetchLeaves.Front()).(overfetchRange)
+
+		chunkReader, err := bucket.NewRangeReader(ctx, key, int64(or.Rng.SrcOffset), int64(or.Rng.Length))
+		if err != nil {
+			return err
+		}
+
+		for _, cd := range or.CopyDiscards {
+
+			leafBytes := make([]byte, cd.Wanted)
+			_, err := io.ReadFull(chunkReader, leafBytes)
+			if err != nil {
+				return err
+			}
+			leafdir := DeserializeEntries(bytes.NewBuffer(leafBytes), header.InternalCompression)
+			newEntries, newLeaves := RelevantEntries(relevantSet, uint8(maxzoom), leafdir)
+
+			if len(newLeaves) > 0 {
+				panic("This doesn't support leaf level 2+.")
+			}
+			tileEntries = append(tileEntries, newEntries...)
+
+			_, err = io.CopyN(io.Discard, chunkReader, int64(cd.Discard))
+			if err != nil {
+				return err
+			}
+		}
+		chunkReader.Close()
+	}
+
+	sort.Slice(tileEntries, func(i, j int) bool {
+		return tileEntries[i].TileID < tileEntries[j].TileID
+	})
+
+	logger.Printf("Region tiles %d, result tile entries %d\n", relevantSet.GetCardinality(), len(tileEntries))
+
+	// 6. create the new header and chunk list
+	// we now need to re-encode this entry list using cumulative offsets
+	reencoded, tileParts, tiledataLength, addressedTiles, tileContents := reencodeEntries(tileEntries)
+
+	overfetchRanges, totalBytes := mergeRanges(tileParts, overfetch)
+
+	logger.Printf("fetching %d tiles, %d chunks, %d requests\n", len(reencoded), len(tileParts), overfetchRanges.Len())
+
+	// construct the directories
+	newRootBytes, newLeavesBytes, _ := BuildDirectories(reencoded, 16384-HeaderV3LenBytes, Gzip)
+
+	// 7. prepare the modified header
+	header.RootOffset = HeaderV3LenBytes
+	header.RootLength = uint64(len(newRootBytes))
+	header.MetadataOffset = header.RootOffset + header.RootLength
+	header.LeafDirectoryOffset = header.MetadataOffset + header.MetadataLength
+	header.LeafDirectoryLength = uint64(len(newLeavesBytes))
+	header.TileDataOffset = header.LeafDirectoryOffset + header.LeafDirectoryLength
+
+	header.TileDataLength = tiledataLength
+	header.AddressedTilesCount = addressedTiles
+	header.TileEntriesCount = uint64(len(tileEntries))
+	header.TileContentsCount = tileContents
+
+	header.MaxZoom = uint8(maxzoom)
+	header.MinZoom = uint8(minzoom)
+	if header.CenterZoom < header.MinZoom {
+		header.CenterZoom = header.MinZoom
+	} else if header.CenterZoom > header.MaxZoom {
+		header.CenterZoom = header.MaxZoom
+	}
+
+	headerBytes := SerializeHeader(header)
+
+	totalActualBytes := uint64(0)
+	for _, x := range tileParts {
+		totalActualBytes += x.Length
+	}
+
+	// 8. write the header
+	_, err = writer.Write(headerBytes)
+	if err != nil {
+		return err
+	}
+
+	// 9. write the root directory
+	_, err = writer.Write(newRootBytes)
+	if err != nil {
+		return err
+	}
+
+	// 10. get and write the metadata
+	metadataReader, err := bucket.NewRangeReader(ctx, key, int64(sourceMetadataOffset), int64(header.MetadataLength))
+	if err != nil {
+		return err
+	}
+	metadataBytes, err := io.ReadAll(metadataReader)
+	metadataReader.Close()
+	if err != nil {
+		return err
+	}
+
+	_, err = writer.Write(metadataBytes)
+	if err != nil {
+		return err
+	}
+
+	// 11. write the leaf directories
+	_, err = writer.Write(newLeavesBytes)
+	if err != nil {
+		return err
+	}
+
+	// 12. write tile data
+	// Since we're writing to a generic io.Writer which doesn't support random access,
+	// we need to write tiles in sequential order by DstOffset
+	// First, convert the overfetchRanges list to a slice sorted by DstOffset
+	sortedRanges := make([]overfetchRange, 0, overfetchRanges.Len())
+	for overfetchRanges.Len() > 0 {
+		sortedRanges = append(sortedRanges, overfetchRanges.Remove(overfetchRanges.Front()).(overfetchRange))
+	}
+
+	// Sort by destination offset
+	sort.Slice(sortedRanges, func(i, j int) bool {
+		return sortedRanges[i].Rng.DstOffset < sortedRanges[j].Rng.DstOffset
+	})
+
+	bar := defaultBytesProgressbar(
+		logger,
+		int64(totalBytes),
+		"fetching chunks",
+	)
+
+	// Download and write tiles sequentially
+	for _, or := range sortedRanges {
+		tileReader, err := bucket.NewRangeReader(ctx, key, int64(sourceTileDataOffset+or.Rng.SrcOffset), int64(or.Rng.Length))
+		if err != nil {
+			return err
+		}
+
+		for _, cd := range or.CopyDiscards {
+			// Copy wanted bytes to writer
+			_, err := io.CopyN(io.MultiWriter(writer, bar), tileReader, int64(cd.Wanted))
+			if err != nil {
+				tileReader.Close()
+				return err
+			}
+
+			// Discard unwanted bytes (overfetch)
+			_, err = io.CopyN(bar, tileReader, int64(cd.Discard))
+			if err != nil {
+				tileReader.Close()
+				return err
+			}
+		}
+		tileReader.Close()
+	}
+
+	logger.Printf("Completed in %v (%v tiles/s).\n", time.Since(start), float64(len(reencoded))/float64(time.Since(start).Seconds()))
+	logger.Printf("Extract transferred %s (overfetch %v) for an archive size of %s\n", humanize.Bytes(totalBytes), overfetch, humanize.Bytes(totalActualBytes))
+
+	return nil
+}
+
+// ExtractToBucket extracts a smaller archive from local or remote archive and writes to a cloud bucket.
+// This supports streaming to S3, GCS, Azure Blob Storage, etc. using the gocloud.dev/blob Writer.
+// Unlike Extract which writes to a local file with random access, this writes sequentially to the bucket.
+func ExtractToBucket(ctx context.Context, logger *log.Logger, bucketURL string, key string, minzoom int8, maxzoom int8, regionFile string, bbox string, destBucket string, destKey string, downloadThreads int, overfetch float32, dryRun bool) error {
+	// 1. fetch the header
+	start := time.Now()
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	bucketURL, key, err := NormalizeBucketKey(bucketURL, "", key)
+
+	if err != nil {
+		return err
+	}
+
+	bucket, err := OpenBucket(ctx, bucketURL, "")
+
+	if err != nil {
+		return fmt.Errorf("Failed to open bucket for %s, %w", bucketURL, err)
+	}
+	defer bucket.Close()
+
+	r, err := bucket.NewRangeReader(ctx, key, 0, HeaderV3LenBytes)
+
+	if err != nil {
+		return fmt.Errorf("Failed to create range reader for %s, %w", key, err)
+	}
+	b, err := io.ReadAll(r)
+	if err != nil {
+		return err
+	}
+	r.Close()
+
+	header, err := DeserializeHeader(b[0:HeaderV3LenBytes])
+
+	if !header.Clustered {
+		return fmt.Errorf("source archive must be clustered for extracts")
+	}
+
+	sourceMetadataOffset := header.MetadataOffset
+	sourceTileDataOffset := header.TileDataOffset
+
+	if minzoom == -1 || int8(header.MinZoom) > minzoom {
+		minzoom = int8(header.MinZoom)
+	}
+
+	if maxzoom == -1 || int8(header.MaxZoom) < maxzoom {
+		maxzoom = int8(header.MaxZoom)
+	}
+
+	if minzoom > maxzoom {
+		return fmt.Errorf("minzoom cannot be greater than maxzoom")
+	}
+
+	var relevantSet *roaring64.Bitmap
+	if regionFile != "" || bbox != "" {
+		if regionFile != "" && bbox != "" {
+			return fmt.Errorf("only one of region and bbox can be specified")
+		}
+
+		var multipolygon orb.MultiPolygon
+
+		if regionFile != "" {
+			dat, _ := ioutil.ReadFile(regionFile)
+			multipolygon, err = UnmarshalRegion(dat)
+
+			if err != nil {
+				return err
+			}
+		} else {
+			multipolygon, err = BboxRegion(bbox)
+			if err != nil {
+				return err
+			}
+		}
+
+		// 2. construct a relevance bitmap
+
+		bound := multipolygon.Bound()
+
+		boundarySet, interiorSet := bitmapMultiPolygon(uint8(maxzoom), multipolygon)
+		relevantSet = boundarySet
+		relevantSet.Or(interiorSet)
+		generalizeOr(relevantSet, uint8(minzoom))
+
+		header.MinLonE7 = int32(bound.Left() * 10000000)
+		header.MinLatE7 = int32(bound.Bottom() * 10000000)
+		header.MaxLonE7 = int32(bound.Right() * 10000000)
+		header.MaxLatE7 = int32(bound.Top() * 10000000)
+		header.CenterLonE7 = int32(bound.Center().X() * 10000000)
+		header.CenterLatE7 = int32(bound.Center().Y() * 10000000)
+	} else {
+		relevantSet = roaring64.New()
+		relevantSet.AddRange(ZxyToID(uint8(minzoom), 0, 0), ZxyToID(uint8(maxzoom)+1, 0, 0))
+	}
+
+	// 3. get relevant entries from root
+	dirOffset := header.RootOffset
+	dirLength := header.RootLength
+
+	rootReader, err := bucket.NewRangeReader(ctx, key, int64(dirOffset), int64(dirLength))
+	if err != nil {
+		return err
+	}
+	defer rootReader.Close()
+	rootBytes, err := io.ReadAll(rootReader)
+	if err != nil {
+		return err
+	}
+
+	rootDir := DeserializeEntries(bytes.NewBuffer(rootBytes), header.InternalCompression)
+
+	tileEntries, leaves := RelevantEntries(relevantSet, uint8(maxzoom), rootDir)
+
+	// 4. get all relevant leaf entries
+
+	leafRanges := make([]srcDstRange, 0)
+	for _, leaf := range leaves {
+		leafRanges = append(leafRanges, srcDstRange{header.LeafDirectoryOffset + leaf.Offset, 0, uint64(leaf.Length)})
+	}
+
+	overfetchLeaves, _ := mergeRanges(leafRanges, overfetch)
+	numOverfetchLeaves := overfetchLeaves.Len()
+	logger.Printf("fetching %d dirs, %d chunks, %d requests\n", len(leaves), len(leafRanges), overfetchLeaves.Len())
+
+	for {
+		if overfetchLeaves.Len() == 0 {
+			break
+		}
+		or := overfetchLeaves.Remove(overfetchLeaves.Front()).(overfetchRange)
+
+		chunkReader, err := bucket.NewRangeReader(ctx, key, int64(or.Rng.SrcOffset), int64(or.Rng.Length))
+		if err != nil {
+			return err
+		}
+
+		for _, cd := range or.CopyDiscards {
+
+			leafBytes := make([]byte, cd.Wanted)
+			_, err := io.ReadFull(chunkReader, leafBytes)
+			if err != nil {
+				return err
+			}
+			leafdir := DeserializeEntries(bytes.NewBuffer(leafBytes), header.InternalCompression)
+			newEntries, newLeaves := RelevantEntries(relevantSet, uint8(maxzoom), leafdir)
+
+			if len(newLeaves) > 0 {
+				panic("This doesn't support leaf level 2+.")
+			}
+			tileEntries = append(tileEntries, newEntries...)
+
+			_, err = io.CopyN(io.Discard, chunkReader, int64(cd.Discard))
+			if err != nil {
+				return err
+			}
+		}
+		chunkReader.Close()
+	}
+
+	sort.Slice(tileEntries, func(i, j int) bool {
+		return tileEntries[i].TileID < tileEntries[j].TileID
+	})
+
+	logger.Printf("Region tiles %d, result tile entries %d\n", relevantSet.GetCardinality(), len(tileEntries))
+
+	// 6. create the new header and chunk list
+	// we now need to re-encode this entry list using cumulative offsets
+	reencoded, tileParts, tiledataLength, addressedTiles, tileContents := reencodeEntries(tileEntries)
+
+	overfetchRanges, totalBytes := mergeRanges(tileParts, overfetch)
+
+	numOverfetchRanges := overfetchRanges.Len()
+	logger.Printf("fetching %d tiles, %d chunks, %d requests\n", len(reencoded), len(tileParts), overfetchRanges.Len())
+
+	// construct the directories
+	newRootBytes, newLeavesBytes, _ := BuildDirectories(reencoded, 16384-HeaderV3LenBytes, Gzip)
+
+	// 7. prepare the modified header
+	header.RootOffset = HeaderV3LenBytes
+	header.RootLength = uint64(len(newRootBytes))
+	header.MetadataOffset = header.RootOffset + header.RootLength
+	header.LeafDirectoryOffset = header.MetadataOffset + header.MetadataLength
+	header.LeafDirectoryLength = uint64(len(newLeavesBytes))
+	header.TileDataOffset = header.LeafDirectoryOffset + header.LeafDirectoryLength
+
+	header.TileDataLength = tiledataLength
+	header.AddressedTilesCount = addressedTiles
+	header.TileEntriesCount = uint64(len(tileEntries))
+	header.TileContentsCount = tileContents
+
+	header.MaxZoom = uint8(maxzoom)
+	header.MinZoom = uint8(minzoom)
+	if header.CenterZoom < header.MinZoom {
+		header.CenterZoom = header.MinZoom
+	} else if header.CenterZoom > header.MaxZoom {
+		header.CenterZoom = header.MaxZoom
+	}
+
+	headerBytes := SerializeHeader(header)
+
+	totalActualBytes := uint64(0)
+	for _, x := range tileParts {
+		totalActualBytes += x.Length
+	}
+
+	if !dryRun {
+		// Open destination bucket
+		destBucketHandle, err := blob.OpenBucket(ctx, destBucket)
+		if err != nil {
+			return fmt.Errorf("Failed to open destination bucket: %w", err)
+		}
+		defer destBucketHandle.Close()
+
+		// Calculate expected total size for buffer sizing
+		expectedSize := int64(HeaderV3LenBytes + len(newRootBytes) + int(header.MetadataLength) + len(newLeavesBytes) + int(totalActualBytes))
+
+		// Create blob writer with appropriate options
+		opts := &blob.WriterOptions{
+			BufferSize:     partSizeBytes(expectedSize),
+			MaxConcurrency: downloadThreads,
+		}
+
+		writer, err := destBucketHandle.NewWriter(ctx, destKey, opts)
+		if err != nil {
+			return fmt.Errorf("Failed to create bucket writer: %w", err)
+		}
+
+		// We'll use a buffered approach to ensure we write sequentially
+		// 8. write the header
+		_, err = writer.Write(headerBytes)
+		if err != nil {
+			writer.Close()
+			return err
+		}
+
+		// 9. write the root directory
+		_, err = writer.Write(newRootBytes)
+		if err != nil {
+			writer.Close()
+			return err
+		}
+
+		// 10. get and write the metadata
+		metadataReader, err := bucket.NewRangeReader(ctx, key, int64(sourceMetadataOffset), int64(header.MetadataLength))
+		if err != nil {
+			writer.Close()
+			return err
+		}
+		metadataBytes, err := io.ReadAll(metadataReader)
+		metadataReader.Close()
+		if err != nil {
+			writer.Close()
+			return err
+		}
+
+		_, err = writer.Write(metadataBytes)
+		if err != nil {
+			writer.Close()
+			return err
+		}
+
+		// 11. write the leaf directories
+		_, err = writer.Write(newLeavesBytes)
+		if err != nil {
+			writer.Close()
+			return err
+		}
+
+		// 12. write tile data
+		// Since we're writing to a blob.Writer which doesn't support random access,
+		// we need to write tiles in sequential order by DstOffset
+		// First, convert the overfetchRanges list to a slice sorted by DstOffset
+		sortedRanges := make([]overfetchRange, 0, overfetchRanges.Len())
+		for overfetchRanges.Len() > 0 {
+			sortedRanges = append(sortedRanges, overfetchRanges.Remove(overfetchRanges.Front()).(overfetchRange))
+		}
+
+		// Sort by destination offset
+		sort.Slice(sortedRanges, func(i, j int) bool {
+			return sortedRanges[i].Rng.DstOffset < sortedRanges[j].Rng.DstOffset
+		})
+
+		bar := defaultBytesProgressbar(
+			logger,
+			int64(totalBytes),
+			"fetching chunks",
+		)
+
+		// Download and write tiles sequentially
+		for _, or := range sortedRanges {
+			tileReader, err := bucket.NewRangeReader(ctx, key, int64(sourceTileDataOffset+or.Rng.SrcOffset), int64(or.Rng.Length))
+			if err != nil {
+				writer.Close()
+				return err
+			}
+
+			for _, cd := range or.CopyDiscards {
+				// Copy wanted bytes to writer
+				_, err := io.CopyN(io.MultiWriter(writer, bar), tileReader, int64(cd.Wanted))
+				if err != nil {
+					tileReader.Close()
+					writer.Close()
+					return err
+				}
+
+				// Discard unwanted bytes (overfetch)
+				_, err = io.CopyN(bar, tileReader, int64(cd.Discard))
+				if err != nil {
+					tileReader.Close()
+					writer.Close()
+					return err
+				}
+			}
+			tileReader.Close()
+		}
+
+		// Close the writer to finalize the upload
+		if err := writer.Close(); err != nil {
+			return fmt.Errorf("Failed to finalize upload: %w", err)
 		}
 	}
 

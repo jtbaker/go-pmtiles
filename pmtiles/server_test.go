@@ -438,3 +438,72 @@ func TestCorsOptions(t *testing.T) {
 	assert.Equal(t, 204, res.Code)
 	assert.Equal(t, "*", res.Header().Get("Access-Control-Allow-Origin"))
 }
+
+func TestExtractEndpointMissingURL(t *testing.T) {
+	_, server := newServer(t)
+	res := httptest.NewRecorder()
+	req, _ := http.NewRequest("GET", "/extract?bbox=-10,35,5,45", nil)
+	server.ServeHTTP(res, req)
+	assert.Equal(t, 400, res.Code)
+	assert.Contains(t, res.Body.String(), "url parameter is required")
+}
+
+func TestExtractEndpointMissingBbox(t *testing.T) {
+	_, server := newServer(t)
+	res := httptest.NewRecorder()
+	req, _ := http.NewRequest("GET", "/extract?url=http://example.com/test.pmtiles", nil)
+	server.ServeHTTP(res, req)
+	assert.Equal(t, 400, res.Code)
+	assert.Contains(t, res.Body.String(), "bbox parameter is required")
+}
+
+func TestExtractEndpointInvalidMinzoom(t *testing.T) {
+	_, server := newServer(t)
+	res := httptest.NewRecorder()
+	req, _ := http.NewRequest("GET", "/extract?url=http://example.com/test.pmtiles&bbox=-10,35,5,45&minzoom=invalid", nil)
+	server.ServeHTTP(res, req)
+	assert.Equal(t, 400, res.Code)
+	assert.Contains(t, res.Body.String(), "Invalid minzoom parameter")
+}
+
+func TestExtractEndpointInvalidMaxzoom(t *testing.T) {
+	_, server := newServer(t)
+	res := httptest.NewRecorder()
+	req, _ := http.NewRequest("GET", "/extract?url=http://example.com/test.pmtiles&bbox=-10,35,5,45&maxzoom=invalid", nil)
+	server.ServeHTTP(res, req)
+	assert.Equal(t, 400, res.Code)
+	assert.Contains(t, res.Body.String(), "Invalid maxzoom parameter")
+}
+
+func TestExtractEndpointInvalidOverfetch(t *testing.T) {
+	_, server := newServer(t)
+	res := httptest.NewRecorder()
+	req, _ := http.NewRequest("GET", "/extract?url=http://example.com/test.pmtiles&bbox=-10,35,5,45&overfetch=invalid", nil)
+	server.ServeHTTP(res, req)
+	assert.Equal(t, 400, res.Code)
+	assert.Contains(t, res.Body.String(), "Invalid overfetch parameter")
+}
+
+func TestExtractEndpointHeadNotAllowed(t *testing.T) {
+	_, server := newServer(t)
+	res := httptest.NewRecorder()
+	req, _ := http.NewRequest("HEAD", "/extract?url=http://example.com/test.pmtiles&bbox=-10,35,5,45", nil)
+	server.ServeHTTP(res, req)
+	assert.Equal(t, 405, res.Code)
+}
+
+func TestExtractEndpointContentHeaders(t *testing.T) {
+	// We'll test that proper headers are set even if the extract fails
+	// (because we're using a fake URL that won't exist)
+	_, server := newServer(t)
+	res := httptest.NewRecorder()
+
+	// This will fail to extract but should still set headers before attempting
+	req, _ := http.NewRequest("GET", "/extract?url=http://localhost:9999/nonexistent.pmtiles&bbox=-10,35,5,45", nil)
+	server.ServeHTTP(res, req)
+
+	// Even on error, content type should be set since we call WriteHeader(200) first
+	assert.Equal(t, "application/vnd.pmtiles", res.Header().Get("Content-Type"))
+	assert.Contains(t, res.Header().Get("Content-Disposition"), "attachment")
+	assert.Contains(t, res.Header().Get("Content-Disposition"), "extract.pmtiles")
+}

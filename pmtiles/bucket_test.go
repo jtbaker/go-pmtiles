@@ -276,3 +276,47 @@ func TestGenerationEtag(t *testing.T) {
 	assert.Equal(t, int64(123), etagToGeneration("123"))
 	assert.Equal(t, "123", generationToEtag(int64(123)))
 }
+
+func TestParseCloudURL(t *testing.T) {
+	// Test S3 URL without query params
+	bucket, key, err := ParseCloudURL("s3://my-bucket/path/to/file.pmtiles")
+	assert.Nil(t, err)
+	assert.Equal(t, "s3://my-bucket", bucket)
+	assert.Equal(t, "path/to/file.pmtiles", key)
+
+	// Test S3 URL with query params (R2 endpoint)
+	bucket, key, err = ParseCloudURL("s3://my-bucket/file.pmtiles?endpoint=https://account.r2.cloudflarestorage.com&region=auto")
+	assert.Nil(t, err)
+	assert.Equal(t, "s3://my-bucket?endpoint=https://account.r2.cloudflarestorage.com&region=auto", bucket)
+	assert.Equal(t, "file.pmtiles", key)
+
+	// Test GCS URL
+	bucket, key, err = ParseCloudURL("gs://my-gcs-bucket/folder/file.pmtiles")
+	assert.Nil(t, err)
+	assert.Equal(t, "gs://my-gcs-bucket", bucket)
+	assert.Equal(t, "folder/file.pmtiles", key)
+
+	// Test Azure Blob URL
+	bucket, key, err = ParseCloudURL("azblob://mycontainer/path/file.pmtiles")
+	assert.Nil(t, err)
+	assert.Equal(t, "azblob://mycontainer", bucket)
+	assert.Equal(t, "path/file.pmtiles", key)
+
+	// Test URL with no path (just bucket)
+	bucket, key, err = ParseCloudURL("s3://my-bucket")
+	assert.Nil(t, err)
+	assert.Equal(t, "s3://my-bucket", bucket)
+	assert.Equal(t, "", key)
+
+	// Test URL with trailing slash
+	bucket, key, err = ParseCloudURL("s3://my-bucket/")
+	assert.Nil(t, err)
+	assert.Equal(t, "s3://my-bucket", bucket)
+	assert.Equal(t, "", key)
+
+	// Test URL with nested path
+	bucket, key, err = ParseCloudURL("s3://bucket/a/b/c/d/file.pmtiles")
+	assert.Nil(t, err)
+	assert.Equal(t, "s3://bucket", bucket)
+	assert.Equal(t, "a/b/c/d/file.pmtiles", key)
+}

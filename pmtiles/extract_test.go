@@ -1,9 +1,16 @@
 package pmtiles
 
 import (
+	"bytes"
+	"context"
+	"io"
+	"log"
+	"os"
+	"path/filepath"
+	"testing"
+
 	"github.com/RoaringBitmap/roaring/roaring64"
 	"github.com/stretchr/testify/assert"
-	"testing"
 )
 
 func TestRelevantEntries(t *testing.T) {
@@ -172,4 +179,92 @@ func TestMergeRangesNonSrcOrdered(t *testing.T) {
 
 	result, _ := mergeRanges(ranges, 0.1)
 	assert.Equal(t, 2, result.Len())
+}
+
+func TestExtractToWriterSimple(t *testing.T) {
+	// Create a simple mock archive with tiles at various zoom levels
+	header := HeaderV3{
+		TileType: Mvt,
+		Clustered: true,
+	}
+	tiles := map[Zxy][]byte{
+		{0, 0, 0}: {0, 1, 2, 3},
+		{1, 0, 0}: {1, 2, 3, 4},
+		{1, 1, 0}: {2, 3, 4, 5},
+		{2, 0, 0}: {3, 4, 5, 6},
+		{2, 1, 1}: {4, 5, 6, 7},
+	}
+
+	mockBucket := mockBucket{make(map[string][]byte)}
+	mockBucket.items["test.pmtiles"] = fakeArchive(header, map[string]interface{}{}, tiles, false, Gzip)
+
+	// Extract to a buffer
+	var buf bytes.Buffer
+	logger := log.New(io.Discard, "", 0)
+
+	// Create a mock bucket that we can use with ExtractToWriter
+	// We need to use a temp file since ExtractToWriter needs NormalizeBucketKey to work
+	tmp := t.TempDir()
+	assert.Nil(t, os.WriteFile(filepath.Join(tmp, "test.pmtiles"), mockBucket.items["test.pmtiles"], 0666))
+
+	bucketURL, _, err := NormalizeBucketKey("", tmp, "")
+	assert.Nil(t, err)
+
+	err = ExtractToWriter(context.Background(), logger, bucketURL, "test.pmtiles", 0, 1, "", "", &buf, 0.05)
+	assert.Nil(t, err)
+
+	// Verify the extracted archive is valid
+	extractedBytes := buf.Bytes()
+	assert.True(t, len(extractedBytes) > 0)
+
+	// Deserialize and verify header
+	extractedHeader, err := DeserializeHeader(extractedBytes[0:HeaderV3LenBytes])
+	assert.Nil(t, err)
+	assert.Equal(t, TileType(Mvt), extractedHeader.TileType)
+	assert.Equal(t, uint8(0), extractedHeader.MinZoom)
+	assert.Equal(t, uint8(1), extractedHeader.MaxZoom)
+	assert.True(t, extractedHeader.Clustered)
+}
+
+func TestExtractToWriterWithBbox(t *testing.T) {
+	// Create archive with tiles across the world
+	header := HeaderV3{
+		TileType: Mvt,
+		Clustered: true,
+	}
+	tiles := map[Zxy][]byte{
+		{2, 0, 0}: {0, 1, 2, 3},  // Northwest
+		{2, 3, 0}: {1, 2, 3, 4},  // Northeast
+		{2, 0, 3}: {2, 3, 4, 5},  // Southwest
+		{2, 3, 3}: {3, 4, 5, 6},  // Southeast
+		{2, 1, 1}: {4, 5, 6, 7},  // Center
+		{2, 2, 2}: {5, 6, 7, 8},  // Center
+	}
+
+	tmp := t.TempDir()
+	archiveBytes := fakeArchive(header, map[string]interface{}{}, tiles, false, Gzip)
+	assert.Nil(t, os.WriteFile(filepath.Join(tmp, "world.pmtiles"), archiveBytes, 0666))
+
+	bucketURL, _, err := NormalizeBucketKey("", tmp, "")
+	assert.Nil(t, err)
+
+	// Extract only western hemisphere (x=0,1)
+	var buf bytes.Buffer
+	logger := log.New(io.Discard, "", 0)
+
+	// bbox: min_lon, min_lat, max_lon, max_lat
+	// Western hemisphere roughly: -180 to 0 degrees longitude
+	err = ExtractToWriter(context.Background(), logger, bucketURL, "world.pmtiles", 2, 2, "", "-180,-85,0,85", &buf, 0.05)
+	assert.Nil(t, err)
+
+	// Verify we got some data
+	extractedBytes := buf.Bytes()
+	assert.True(t, len(extractedBytes) > 0)
+
+	extractedHeader, err := DeserializeHeader(extractedBytes[0:HeaderV3LenBytes])
+	assert.Nil(t, err)
+	assert.Equal(t, uint8(2), extractedHeader.MinZoom)
+	assert.Equal(t, uint8(2), extractedHeader.MaxZoom)
+	// Should have fewer tiles than the original
+	assert.True(t, extractedHeader.TileEntriesCount < 6)
 }
